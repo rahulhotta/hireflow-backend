@@ -11,8 +11,7 @@ from app.core.security import (
     RESET_TOKEN_EXPIRE_MINUTES,
 )
 from app.core.mailer import send_password_reset_email
-from app.schemas.user import UserCreate, ForgotPasswordRequest, ResetPasswordRequest
-
+from app.schemas.user import UserCreate, ForgotPasswordRequest, ResetPasswordRequest, ChangePassword
 
 user_table = "users"
 password_reset_token_table = "password_reset_tokens"
@@ -205,6 +204,61 @@ def handle_reset_password(payload: ResetPasswordRequest, conn: connection) -> di
         return {
             "status": "success",
             "message": "Password has been reset successfully.",
+        }
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        cursor.close()
+
+
+def handle_change_password(
+        payload: ChangePassword,
+        current_user: dict,
+        conn: connection
+) -> dict:
+    """
+    Changes the password of an already-authenticated user.
+
+    Requires the current password as re-authentication, and burns any
+    outstanding reset tokens in the same transaction.
+    """
+
+    cursor = conn.cursor()
+    try:
+        select_query = f"SELECT hashed_password FROM {user_table} WHERE id = %s;"
+        cursor.execute(select_query, (current_user["id"],))
+        user = cursor.fetchone()
+
+        if user is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Could not validate credentials",
+            )
+
+        if not verify_password(payload.current_password, user["hashed_password"]):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Current password is incorrect.",
+            )
+
+        new_hashed_password = hash_password(payload.password)
+
+        update_user_query = f"""UPDATE {user_table} SET hashed_password = %s WHERE id = %s;"""
+
+        cursor.execute(update_user_query, (new_hashed_password, current_user["id"]))
+
+        burn_tokens_query = f"""
+                UPDATE {password_reset_token_table} SET used = TRUE
+                WHERE user_id = %s AND used = FALSE;
+            """
+        cursor.execute(burn_tokens_query, (current_user["id"],))
+
+        conn.commit()
+
+        return {
+            "status": "success",
+            "message": "Password changed successfully.",
         }
     except Exception:
         conn.rollback()

@@ -9,14 +9,15 @@ from app.schemas.user import (
     UserResponse,
     MessageResponse,
     ForgotPasswordRequest,
-    ResetPasswordRequest
+    ResetPasswordRequest, ChangePassword
 )
 from app.handlers.auth_handler import (
     handle_login_user,
     handle_get_me,
     handle_register_user,
     handle_forgot_password,
-    handle_reset_password
+    handle_reset_password,
+    handle_change_password
 )
 from app.core.security import get_current_user, COOKIE_NAME, ACCESS_TOKEN_EXPIRE_MINUTES
 from app.config import settings
@@ -103,3 +104,19 @@ def reset_password(
     Completes the password reset using the single-use token from the email.
     """
     return handle_reset_password(payload=payload, conn=conn)
+
+@router.post("/change-password", response_model=MessageResponse)
+def change_password(
+        payload: ChangePassword,
+        current_user: dict = Depends(get_current_user),
+        conn: connection = Depends(get_db_connection)
+):
+    """
+    Changes the password for the authenticated user.
+    Requires the current password as re-authentication.
+    """
+    return handle_change_password(
+        payload = payload,
+        current_user = current_user,
+        conn = conn
+    )
