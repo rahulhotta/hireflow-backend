@@ -1,5 +1,14 @@
+# Secrets
 .env
+
+# Python
 __pycache__/
 *.pyc
- /.idea
- /venv
+
+# Virtual environments
+.venv/
+venv/
+
+# IDE
+.idea/
+.vscode/
