@@ -1,66 +1,96 @@
-from fastapi import APIRouter, Depends, status, Response
+import logging
+
+from fastapi import APIRouter, Cookie, Depends, Response, status
+from fastapi.responses import RedirectResponse
 from psycopg2.extensions import connection
-from fastapi.security import OAuth2PasswordRequestForm
 
 from app.database import get_db_connection
-
-from app.schemas.user import (
-    UserCreate,
-    UserResponse,
-    MessageResponse,
-    ForgotPasswordRequest,
-    ResetPasswordRequest, ChangePassword
-)
+from app.schemas.user import UserResponse, MessageResponse
 from app.handlers.auth_handler import (
-    handle_login_user,
+    OAuthError,
     handle_get_me,
-    handle_register_user,
-    handle_forgot_password,
-    handle_reset_password,
-    handle_change_password
+    handle_google_callback,
+    handle_google_login,
 )
-from app.core.security import get_current_user, COOKIE_NAME, ACCESS_TOKEN_EXPIRE_MINUTES
+from app.core.security import (
+    get_current_user,
+    COOKIE_NAME,
+    ACCESS_TOKEN_EXPIRE_MINUTES,
+    OAUTH_STATE_COOKIE,
+    OAUTH_STATE_MAX_AGE_SECONDS,
+    OAUTH_COOKIE_PATH,
+)
 from app.config import settings
 
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
-@router.post("/register", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
-def register_user(
-        user_data: UserCreate,
-        conn: connection = Depends(get_db_connection)):
+@router.get("/google/login")
+def google_login():
     """
-    HTTP Endpoint: Delegates registration logic to the auth handler.
+    Starts Google SSO: stores a random `state` in a short-lived cookie and
+    redirects the browser to Google's consent screen.
     """
-    return handle_register_user(user_data=user_data, conn=conn)
+    auth_url, state = handle_google_login()
 
-
-@router.post("/login", response_model=MessageResponse)
-def login_user(
-        response: Response,
-        form_data: OAuth2PasswordRequestForm = Depends(),
-        conn: connection = Depends(get_db_connection)):
-    """
-    HTTP Endpoint for User Login. Expects form-data (username & password).
-    Sets the JWT in an HttpOnly cookie.
-    """
-
-    login_result =  handle_login_user(form_data=form_data, conn=conn)
-
+    # Cookies must be set on the returned response object, not an injected `Response`.
+    response = RedirectResponse(url=auth_url, status_code=status.HTTP_302_FOUND)
     response.set_cookie(
-        key=COOKIE_NAME,
-        value=login_result['access_token'],
+        key=OAUTH_STATE_COOKIE,
+        value=state,
+        max_age=OAUTH_STATE_MAX_AGE_SECONDS,
         httponly=True,
-        secure=settings.COOKIE_SECURE,  # must be True in production (HTTPS)
+        secure=settings.COOKIE_SECURE,
         samesite="lax",
-        max_age=ACCESS_TOKEN_EXPIRE_MINUTES * 60,
-        path="/",
+        path=OAUTH_COOKIE_PATH,
     )
-    return {
-        "status": "success",
-        "message": "Logged in successfully"
-    }
+    return response
+
+
+@router.get("/google/callback")
+def google_callback(
+        code: str | None = None,
+        state: str | None = None,
+        error: str | None = None,
+        oauth_state: str | None = Cookie(default=None, alias=OAUTH_STATE_COOKIE),
+        conn: connection = Depends(get_db_connection)):
+    """
+    Google redirects the browser here after the consent screen.
+    """
+    try:
+        access_token = handle_google_callback(
+            conn=conn, code=code, state=state, cookie_state=oauth_state, error=error,
+        )
+    except OAuthError as e:
+        logger.warning("Google SSO failed: %s", e)
+        response = RedirectResponse(
+            url=f"{settings.FRONTEND_URL}/login?error=google_auth_failed",
+            status_code=status.HTTP_302_FOUND,
+        )
+    else:
+        response = RedirectResponse(url=settings.FRONTEND_URL, status_code=status.HTTP_302_FOUND)
+        response.set_cookie(
+            key=COOKIE_NAME,
+            value=access_token,
+            max_age=ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+            httponly=True,
+            secure=settings.COOKIE_SECURE,
+            samesite="lax",
+            path="/",
+        )
+
+    # The state is single-use: clear it on success AND failure.
+    response.delete_cookie(
+        key=OAUTH_STATE_COOKIE,
+        path=OAUTH_COOKIE_PATH,
+        httponly=True,
+        secure=settings.COOKIE_SECURE,
+        samesite="lax",
+    )
+    return response
+
 
 @router.post("/logout", response_model=MessageResponse)
 def logout(response: Response):
@@ -71,7 +101,7 @@ def logout(response: Response):
         key=COOKIE_NAME,
         path="/",
         httponly=True,
-        secure=settings.COOKIE_SECURE,  # must match /login; True in production
+        secure=settings.COOKIE_SECURE,  # must match the cookie set at login; True in production
         samesite="lax",
     )
     return {"status": "success", "message": "Logged out successfully"}
@@ -82,41 +112,3 @@ def get_me(current_user: dict = Depends(get_current_user)):
         Protected Endpoint: Returns current user details. Requires JWT in cookie.
     """
     return handle_get_me(current_user=current_user)
-
-@router.post("/forgot-password", response_model=MessageResponse)
-def forgot_password(
-        payload: ForgotPasswordRequest,
-        conn: connection = Depends(get_db_connection)
-):
-    """
-    Starts the password reset flow. Always returns the same generic
-    message so callers cannot discover which emails are registered.
-    """
-    return handle_forgot_password(payload=payload, conn=conn)
-
-
-@router.post("/reset-password", response_model=MessageResponse)
-def reset_password(
-        payload: ResetPasswordRequest,
-        conn: connection = Depends(get_db_connection)
-):
-    """
-    Completes the password reset using the single-use token from the email.
-    """
-    return handle_reset_password(payload=payload, conn=conn)
-
-@router.post("/change-password", response_model=MessageResponse)
-def change_password(
-        payload: ChangePassword,
-        current_user: dict = Depends(get_current_user),
-        conn: connection = Depends(get_db_connection)
-):
-    """
-    Changes the password for the authenticated user.
-    Requires the current password as re-authentication.
-    """
-    return handle_change_password(
-        payload = payload,
-        current_user = current_user,
-        conn = conn
-    )

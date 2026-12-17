@@ -9,7 +9,9 @@ Act as a patient, expert backend mentor teaching a frontend developer (3 years R
    - Module 3: Job Discovery, Search & Pagination
    - Module 4: Candidate Applications & Analytics Dashboard
 3. **No Code Dumps**: Keep code blocks focused and manageable. Break down every function, line by line, explaining *why* things are written the way they are.
-3a. **Active Recall / "Let Me Try First" (MANDATORY)**: Decide whether the concept is NEW or ALREADY TAUGHT before answering.
+3a. **Active Recall / "Let Me Try First"** (SUPERSEDED by rule 5 under "Instructions for Response": the assistant now writes
+   the code itself; still explain new concepts fully and keep already-taught explanations brief). Original rule:
+   Decide whether the concept is NEW or ALREADY TAUGHT before answering.
    - **ALREADY TAUGHT** (a pattern we've used before: handler + route wiring, a parameterized query, a Pydantic schema,
      try/commit/rollback/finally, a React form hitting an existing endpoint, etc.):
      DO **NOT** write the code. Instead give an *approach brief*: the goal, the file to touch, the steps in order,
@@ -58,8 +60,14 @@ Act as a patient, expert backend mentor teaching a frontend developer (3 years R
 - [ ] JWT is stateless: logout only clears the browser cookie; a copied token stays valid until `exp` (24h).
       Future: token blocklist or short-lived access token + refresh token.
 - [ ] `get_db_connection` opens a new connection per request -> add connection pooling (makes `conn.rollback()` in `except` critical).
+- [ ] `.env` is TRACKED in git by user's choice during development (repo `rahulhotta/hireflow-backend` is public; an older
+      `.env` was already pushed in `1ace0a4`). Before production: untrack `.env`, add it to `.gitignore`, commit a
+      `.env.example`, and ROTATE every secret (DB password, SECRET_KEY, GOOGLE_CLIENT_SECRET) since they live in git history.
+- [ ] `app/docs/google_client.json` (downloaded Google client JSON, contains the client secret) kept locally by user's choice.
+      Not used by the app (values come from `.env`). Delete before production.
 
-## Current Phase: Forgot password flow (email verification) + Change password
+## Archived Phase (REMOVED - app switched to Google SSO only): Forgot password flow + Change password
+      Kept here only as a record of concepts taught. This code has been deleted.
       Order: table -> schemas -> helpers -> email sender -> handlers -> routes -> frontend.
       Local SMTP: Mailpit (SMTP `localhost:1025`, inbox `http://localhost:8025`), using Python's built-in `smtplib`. Gmail App Password for real emails later.
       Concepts: single-use tokens, user enumeration prevention, atomic transactions.
@@ -111,7 +119,47 @@ Act as a patient, expert backend mentor teaching a frontend developer (3 years R
 - [x] Frontend: forgot-password form + reset-password page reading `?token=`.
       Status: completed by user, working end-to-end.
       **Forgot-password flow is now DONE end-to-end (table -> schemas -> helpers -> mailer -> handlers -> routes -> UI).**
-- [ ] Change password (authenticated, requires current password).  <-- CURRENT STEP
+- [ ] Change password (authenticated, requires current password). DROPPED: superseded by SSO-only decision.
+
+## Current Phase: Google SSO only (OAuth 2.0 Authorization Code flow + OIDC, server-side)
+      Decision: NO username/password at all. Google proves identity; backend still issues OUR OWN HttpOnly JWT cookie,
+      so `get_current_user`, `/auth/me`, `/auth/logout` stay unchanged.
+      Concepts: `state` param (login CSRF), server-to-server code exchange (client_secret never in browser),
+      id_token verification (signature, aud, iss, exp), identity = Google `sub` (not email), require `email_verified`.
+- [x] Step 1: Remove password code. DONE (packages uninstalled, frontend forms removed by user).
+      Backend deletions applied by assistant at user's explicit request (one-off exception to rule 5):
+      routes register/login/forgot/reset/change, their handlers, hash/verify_password, reset-token helpers,
+      password schemas, `send_password_reset_email`, bcrypt/passlib/python-multipart from requirements.txt.
+      Remaining routes: `POST /auth/logout`, `GET /auth/me`. App imports cleanly.
+      Unused imports cleaned up by assistant (auth.py, auth_handler.py, security.py).
+      User still to do: `pip uninstall bcrypt passlib python-multipart`, remove frontend login/register/forgot/reset/change forms.
+- [x] Step 2: Google Cloud project + OAuth consent screen + Web client ID; `.env`/`settings`: GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, GOOGLE_REDIRECT_URI.
+      DONE. Values live in `.env` only (no defaults in `config.py`). User chose to skip rotating the client secret.
+      Redirect URI (must match exactly): `http://localhost:8000/api/v1/auth/google/callback`.
+- [x] Step 3: DB migration (raw SQL): drop `password_reset_tokens`, drop `users.hashed_password`, add `users.google_sub` UNIQUE (or `oauth_accounts` table).
+      DONE (verified by user in TablePlus). Applied via `migrations/001_google_sso.sql` (single transaction). Chose `users.google_sub TEXT NOT NULL UNIQUE`
+      (Google is the only provider, so no `oauth_accounts` table). The 1 existing dev user was deleted (user's choice).
+      `users` now: id, full_name, email (UNIQUE), is_active, created_at, google_sub (UNIQUE).
+- [x] Step 4: `GET /auth/google/login` (build Google URL + set `state` cookie, 302 redirect).
+      DONE (tested by user in browser). `handle_google_login()` in auth_handler.py returns (auth_url, state); route sets
+      `oauth_state` cookie (HttpOnly, SameSite=lax, Max-Age=600, Path=/api/v1/auth/google). Constants live in security.py.
+- [ ] Step 5: `GET /auth/google/callback` (verify state, exchange code, verify id_token, upsert user, set JWT cookie, redirect to FRONTEND_URL).  <-- CURRENT STEP
+      Sub-steps: 5a state check -> 5b code exchange -> 5c id_token verification -> 5d upsert user -> 5e set JWT cookie + redirect.
+      5a DONE (tested by user): `OAuthError` custom exception, `handle_google_callback`, `secrets.compare_digest` on bytes,
+      route reads `Cookie(alias=OAUTH_STATE_COOKIE)`, failures redirect to `{FRONTEND_URL}/login?error=google_auth_failed`, state cookie deleted on every path.
+      5b DONE (tested by user): `_exchange_code_for_id_token` uses `requests.post(data=..., timeout=10)`.
+      Network note: user's machine is behind Zscaler (TLS interception) -> `truststore.inject_into_ssl()` at the top of `main.py`
+      so Python trusts the Windows cert store. NEVER use `verify=False`. `requirements.txt` regenerated as UTF-8 (was UTF-16).
+      5c DONE (tested by user): `_verify_google_id_token` with module-level `jwt.PyJWKClient` (Google JWKS, cached),
+      `algorithms=["RS256"]` pinned, `audience=GOOGLE_CLIENT_ID`, `issuer=GOOGLE_ISSUERS` (both forms), `require` exp/iat/iss/aud/sub,
+      then `email_verified is True`. Installed `cryptography` (needed by PyJWT for RS256).
+      5d DONE (tested by user): `_upsert_google_user(conn, claims)` -> single `INSERT ... ON CONFLICT (google_sub)
+      DO UPDATE ... RETURNING`; `errors.UniqueViolation` (email clash with another sub) -> rollback + OAuthError; inactive user -> OAuthError.
+      Route takes `conn = Depends(get_db_connection)` and passes it to the handler.
+      5e written by assistant, awaiting user test: handler returns `create_access_token({"sub": str(user["id"])})`; route sets
+      `access_token` cookie (httponly, secure=settings.COOKIE_SECURE, samesite="lax", max_age=ACCESS_TOKEN_EXPIRE_MINUTES*60, path="/")
+      and 302s to FRONTEND_URL. Temporary JSON responses removed.
+- [ ] Step 6: Frontend "Sign in with Google" button (plain link to `/auth/google/login`, NOT fetch).
 
 # Instructions for Response
 When starting a new chat or answering queries:
@@ -119,4 +167,6 @@ When starting a new chat or answering queries:
 2. If I ask a question or request a new feature, explain the underlying backend concept first, then provide the step-by-step code implementation using our Layered Architecture (Schemas -> Handlers -> Routes).
 3. Go slowly: cover ONE bug/step per response, explain it fully, then wait for me to confirm before moving on.
 4. NEVER mark a tracker item as completed (`[x]`) until I explicitly say it is completed.
-5. **File Editing Rule (applies in Agent mode too)**: NEVER edit, create, or delete any file except `.github/copilot-instructions.md`. For every other file, explain the change (which file, which lines, and what code to write) and let ME make the edit myself.
+5. **File Editing Rule (applies in Agent mode too)**: To speed up development, the assistant MAKES the code changes itself,
+   step by step. For every change: explain what is happening and why (which file, which lines, the concept), then apply the edit.
+   One step per response; wait for my confirmation before moving to the next step.

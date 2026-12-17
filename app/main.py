@@ -1,3 +1,7 @@
+import truststore
+# Verify HTTPS with the OS certificate store (needed behind Zscaler); must run before any HTTPS call.
+truststore.inject_into_ssl()
+
 import uvicorn
 from fastapi import FastAPI
 from starlette.middleware.cors import CORSMiddleware

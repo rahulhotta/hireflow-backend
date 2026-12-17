@@ -1,267 +1,160 @@
-from fastapi import HTTPException, status
-from datetime import datetime, timedelta, timezone
+import secrets
+from urllib.parse import urlencode
+
+import jwt
+import requests
+from psycopg2 import errors
 from psycopg2.extensions import connection
-import bcrypt
 
-from fastapi.security import OAuth2PasswordRequestForm
-from app.core.security import (
-    create_access_token,
-    generate_reset_token,
-    hash_reset_token,
-    RESET_TOKEN_EXPIRE_MINUTES,
-)
-from app.core.mailer import send_password_reset_email
-from app.schemas.user import UserCreate, ForgotPasswordRequest, ResetPasswordRequest, ChangePassword
+from app.config import settings
+from app.core.security import create_access_token
 
-user_table = "users"
-password_reset_token_table = "password_reset_tokens"
+GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
+GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
+GOOGLE_JWKS_URL = "https://www.googleapis.com/oauth2/v3/certs"
+GOOGLE_ISSUERS = ("https://accounts.google.com", "accounts.google.com")
+GOOGLE_HTTP_TIMEOUT_SECONDS = 10
 
-def hash_password(password: str) -> str:
-    pwd_bytes = password.encode('utf-8')
-    salt = bcrypt.gensalt()
-    hashed = bcrypt.hashpw(pwd_bytes, salt)
-    return hashed.decode('utf-8')
+# Module-level so Google's public keys are cached across requests.
+_google_jwks_client = jwt.PyJWKClient(GOOGLE_JWKS_URL, timeout=GOOGLE_HTTP_TIMEOUT_SECONDS)
 
-def verify_password(plain_password: str, hashed_password: str) -> bool:
-    return bcrypt.checkpw(
-        plain_password.encode('utf-8'),
-        hashed_password.encode('utf-8')
-    )
 
-def handle_register_user(user_data: UserCreate, conn: connection) -> dict:
+class OAuthError(Exception):
+    """Any failure during the Google SSO callback."""
+
+
+def handle_google_login() -> tuple[str, str]:
+    """Builds the Google consent-screen URL. Returns (auth_url, state)."""
+    state = secrets.token_urlsafe(32)
+
+    params = {
+        "client_id": settings.GOOGLE_CLIENT_ID,
+        "redirect_uri": settings.GOOGLE_REDIRECT_URI,
+        "response_type": "code",
+        "scope": "openid email profile",
+        "state": state,
+        "prompt": "select_account",
+    }
+    auth_url = f"{GOOGLE_AUTH_URL}?{urlencode(params)}"
+    return auth_url, state
+
+
+def _exchange_code_for_id_token(code: str) -> str:
+    """Server-to-server call: trades the one-time code for Google's id_token."""
+    try:
+        response = requests.post(
+            GOOGLE_TOKEN_URL,
+            data={
+                "code": code,
+                "client_id": settings.GOOGLE_CLIENT_ID,
+                "client_secret": settings.GOOGLE_CLIENT_SECRET,
+                "redirect_uri": settings.GOOGLE_REDIRECT_URI,
+                "grant_type": "authorization_code",
+            },
+            timeout=GOOGLE_HTTP_TIMEOUT_SECONDS,
+        )
+    except requests.RequestException as e:
+        raise OAuthError(f"Token request failed: {e}") from e
+
+    if response.status_code != 200:
+        raise OAuthError(f"Token exchange rejected ({response.status_code}): {response.text}")
+
+    id_token = response.json().get("id_token")
+    if not id_token:
+        raise OAuthError("Token response has no id_token")
+
+    return id_token
+
+
+def _verify_google_id_token(id_token: str) -> dict:
+    """Checks signature, iss, aud, exp and email_verified. Returns the trusted claims."""
+    try:
+        signing_key = _google_jwks_client.get_signing_key_from_jwt(id_token)
+        claims = jwt.decode(
+            id_token,
+            signing_key.key,
+            algorithms=["RS256"],
+            audience=settings.GOOGLE_CLIENT_ID,
+            issuer=GOOGLE_ISSUERS,
+            options={"require": ["exp", "iat", "iss", "aud", "sub"]},
+        )
+    except jwt.PyJWTError as e:
+        raise OAuthError(f"Invalid id_token: {e}") from e
+
+    if claims.get("email_verified") is not True or not claims.get("email"):
+        raise OAuthError("Google email missing or not verified")
+
+    return claims
+
+
+def _upsert_google_user(conn: connection, claims: dict) -> dict:
+    """Creates the user on first login, refreshes email/name on later logins."""
+    google_sub = claims["sub"]
+    email = claims["email"]
+    full_name = claims.get("name") or email.split("@")[0]
+
+    upsert_user_query = """
+        INSERT INTO users (google_sub, email, full_name)
+        VALUES (%s, %s, %s)
+        ON CONFLICT (google_sub)
+        DO UPDATE
+        SET email = EXCLUDED.email,
+            full_name = EXCLUDED.full_name
+        RETURNING id, full_name, email, is_active, created_at;
     """
-        Business logic for user registration:
-        1. Checks if email is already registered.
-        2. Hashes raw password.
-        3. Inserts record into PostgreSQL using raw SQL.
-        4. Commits transaction and returns created user dict.
-    """
+
     cursor = conn.cursor()
     try:
-        select_query = """
-        SELECT id FROM users WHERE email = %s;
-        """
-
-        cursor.execute(select_query, (user_data.email,))
-        existing_user = cursor.fetchone()
-
-        if existing_user:
-            raise HTTPException(
-                status_code= status.HTTP_400_BAD_REQUEST,
-                detail="A user with the email already exists"
-            )
-
-        # # Truncate password to 72 bytes (bcrypt limit) if necessary
-        # password_bytes = user_data.password.encode('utf-8')
-        # if len(password_bytes) > 72:
-        #     password = password_bytes[:72].decode('utf-8', errors='ignore')
-        # else:
-        #     password = user_data.password
-        hashed_password = hash_password(user_data.password)
-
-        insert_query = """
-            INSERT INTO users (full_name, email, hashed_password)
-            VALUES (%s, %s, %s)
-            RETURNING id, full_name, email, is_active, created_at;
-        """
-        cursor.execute(insert_query, (user_data.full_name, user_data.email, hashed_password) )
-        new_user = cursor.fetchone()
-
-        conn.commit()
-        return new_user
-
-    except Exception as e:
-        conn.rollback()
-        raise e
-    finally:
-        cursor.close()
-
-
-def handle_login_user(form_data: OAuth2PasswordRequestForm, conn: connection) -> dict:
-
-    cursor = conn.cursor()
-
-    try:
-        # 1. Query PostgreSQL for the user by email
-        select_user_query = "select id, email, hashed_password from users where email = %s"
-        cursor.execute(select_user_query, (form_data.username,))
+        cursor.execute(upsert_user_query, (google_sub, email, full_name))
         user = cursor.fetchone()
-
-
-        # 2. Check if the user exists and the password is correct
-        if not user or not verify_password(form_data.password, user["hashed_password"]):
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Incorrect email or password",
-            )
-
-        # 3. Generate signed JWT access token containing user's UUID
-        access_token = create_access_token(data={"sub": str(user["id"])})
-
-        # 4. Return the token according to OAuth2 specification
-        return {"access_token": access_token}
+        conn.commit()
+    except errors.UniqueViolation as e:
+        # Only users.email can clash here: same email, different Google account.
+        conn.rollback()
+        raise OAuthError(f"Email {email} is already linked to another Google account") from e
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         cursor.close()
+
+    if not user["is_active"]:
+        raise OAuthError(f"User {user['id']} is deactivated")
+
+    return user
+
+
+def handle_google_callback(
+        conn: connection,
+        code: str | None,
+        state: str | None,
+        cookie_state: str | None,
+        error: str | None) -> str:
+    """Runs the whole Google callback. Returns OUR access token. Raises OAuthError on any problem."""
+    # 5a: CSRF check
+    if error:
+        raise OAuthError(f"Google returned error: {error}")
+
+    if not code or not state or not cookie_state:
+        raise OAuthError("Missing code, state or state cookie")
+
+    # Bytes avoid a TypeError on non-ASCII input; compare_digest is constant-time.
+    if not secrets.compare_digest(state.encode(), cookie_state.encode()):
+        raise OAuthError("State mismatch")
+
+    # 5b: code -> id_token
+    id_token = _exchange_code_for_id_token(code)
+
+    # 5c: id_token -> trusted identity
+    claims = _verify_google_id_token(id_token)
+
+    # 5d: identity -> HireFlow user row
+    user = _upsert_google_user(conn, claims)
+
+    # 5e: HireFlow session (Google's id_token is discarded from here on)
+    return create_access_token({"sub": str(user["id"])})
 
 
 def handle_get_me(current_user: dict) -> dict:
     """Returns profile data for authenticated user."""
     return current_user
-
-
-def handle_forgot_password(payload: ForgotPasswordRequest, conn: connection) -> dict:
-    """
-    Issues a single-use password reset token and emails the link.
-
-    Always returns the same generic response,whether or not the email
-    exists, to prevent user enumeration.
-    """
-
-    generic_response = {
-        "status": "success",
-        "message": "If an account with that email exists, a reset link has been sent.",
-    }
-
-    cursor = conn.cursor()
-    raw_token = None
-
-    try:
-        select_query = f"SELECT id, email FROM {user_table} WHERE email =%s;"
-        cursor.execute(select_query, (payload.email,))
-
-        user = cursor.fetchone()
-
-        if user is None:
-            return generic_response
-
-        # Invalidate any outstanding tokens for this user.
-        update_query = f"""
-        UPDATE {password_reset_token_table} SET used = TRUE 
-        WHERE user_id = %s AND used = FALSE;
-        """
-        cursor.execute(update_query, (user['id'],))
-        raw_token = generate_reset_token()
-        token_hash = hash_reset_token(raw_token)
-        expires_at = datetime.now(timezone.utc) + timedelta(
-            minutes=RESET_TOKEN_EXPIRE_MINUTES
-        )
-
-        insert_reset_token_query = f"""
-        INSERT INTO {password_reset_token_table} (user_id, token_hash, expires_at)
-        VALUES (%s, %s, %s);
-        """
-        cursor.execute(insert_reset_token_query, (user["id"], token_hash, expires_at))
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        cursor.close()
-
-    if raw_token:
-        send_password_reset_email(to_email=str(payload.email), raw_token=raw_token)
-    return generic_response
-
-def handle_reset_password(payload: ResetPasswordRequest, conn: connection) -> dict:
-    """
-    Consumes a single-use reset token and sets the new password.
-
-    The token row and the user row are updated in ONE transaction so a
-    token can never survive a successful password change.
-    """
-    invalid_token_exception = HTTPException(
-        status_code=status.HTTP_400_BAD_REQUEST,
-        detail="Invalid or expired reset token.",
-    )
-
-    token_hash = hash_reset_token(payload.token)
-    cursor = conn.cursor()
-    try:
-        select_token_query = f"""
-        SELECT id, user_id FROM {password_reset_token_table}       
-        WHERE token_hash = %s AND used = FALSE AND expires_at > NOW(); 
-        """
-        cursor.execute(select_token_query, (token_hash,))
-        token_row = cursor.fetchone()
-
-        if token_row is None:
-            raise invalid_token_exception
-
-        new_hashed_password = hash_password(payload.password)
-
-        update_user_query = f"""
-        UPDATE {user_table} SET hashed_password = %s WHERE id = %s;
-        """
-        cursor.execute(update_user_query, (new_hashed_password, token_row["user_id"]))
-
-        burn_token_query = f"""
-        UPDATE {password_reset_token_table} SET used = TRUE WHERE id = %s;
-        """
-        cursor.execute(burn_token_query, (token_row["id"],))
-
-        conn.commit()
-
-        return {
-            "status": "success",
-            "message": "Password has been reset successfully.",
-        }
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        cursor.close()
-
-
-def handle_change_password(
-        payload: ChangePassword,
-        current_user: dict,
-        conn: connection
-) -> dict:
-    """
-    Changes the password of an already-authenticated user.
-
-    Requires the current password as re-authentication, and burns any
-    outstanding reset tokens in the same transaction.
-    """
-
-    cursor = conn.cursor()
-    try:
-        select_query = f"SELECT hashed_password FROM {user_table} WHERE id = %s;"
-        cursor.execute(select_query, (current_user["id"],))
-        user = cursor.fetchone()
-
-        if user is None:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Could not validate credentials",
-            )
-
-        if not verify_password(payload.current_password, user["hashed_password"]):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Current password is incorrect.",
-            )
-
-        new_hashed_password = hash_password(payload.password)
-
-        update_user_query = f"""UPDATE {user_table} SET hashed_password = %s WHERE id = %s;"""
-
-        cursor.execute(update_user_query, (new_hashed_password, current_user["id"]))
-
-        burn_tokens_query = f"""
-                UPDATE {password_reset_token_table} SET used = TRUE
-                WHERE user_id = %s AND used = FALSE;
-            """
-        cursor.execute(burn_tokens_query, (current_user["id"],))
-
-        conn.commit()
-
-        return {
-            "status": "success",
-            "message": "Password changed successfully.",
-        }
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        cursor.close()

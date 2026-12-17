@@ -1,7 +1,5 @@
-from datetime import  datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 import jwt
-import secrets
-import hashlib
 from fastapi import Depends, HTTPException, status, Request
 from app.database import get_db_connection
 from psycopg2.extensions import connection
@@ -10,18 +8,12 @@ from app.config import settings
 SECRET_KEY = settings.SECRET_KEY
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24  # Token valid for 24 hours
-RESET_TOKEN_EXPIRE_MINUTES = 30
 COOKIE_NAME = "access_token"
 
+OAUTH_STATE_COOKIE = "oauth_state"
+OAUTH_STATE_MAX_AGE_SECONDS = 60 * 10
+OAUTH_COOKIE_PATH = "/api/v1/auth/google"
 
-
-def generate_reset_token() -> str:
-    """Creates the raw token that gets emailed to the user."""
-    return secrets.token_urlsafe(32)
-
-def hash_reset_token(token: str) -> str:
-    """Hashes a reset token for safe storage/lookup in the DB."""
-    return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 def get_token_from_cookie(request: Request) -> str:
     token = request.cookies.get(COOKIE_NAME)

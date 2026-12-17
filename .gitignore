@@ -10,3 +10,7 @@ venv/
 # IDE
 .idea/
 .vscode/
+
+# Secrets
+.env
+app/docs/google_client.json
